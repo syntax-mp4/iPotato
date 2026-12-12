@@ -38,6 +38,7 @@ jobs:
       # Xcode's, whose paths and times differ from runner to runner, and a kept target directory
       # stays fresh (gpu/README.md).
       RVG_COMMITTED_METALLIBS: 1
+      VERSION_NAME: 0.5-g57
     steps:
       - uses: actions/checkout@v7
         with:

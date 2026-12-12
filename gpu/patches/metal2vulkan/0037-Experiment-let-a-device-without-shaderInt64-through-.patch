@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Syntax <syntax@localhost>
+Date: Sat, 12 Dec 2026 10:33:50 +0000
+Subject: [PATCH] Experiment: let a device without shaderInt64 through
+ (M2V_TRY_NO_INT64)
+
+---
+ crates/metal2vulkan-runtime/src/floor.rs | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index d79f34a94f254229b57aba0740be382467e0c277..c085fa9b8e12462bd6bb7b414e76d02320f35f2b 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1640,7 +1640,12 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     for feature in REQUIRED.iter().chain(portability) {
+         if *(feature.field)(&mut reported) == vk::TRUE {
+             *(feature.field)(&mut features) = vk::TRUE;
+-        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT) {
++        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT)
++            // EXPERIMENT, not for upstream: let a device without shaderInt64 through.
++            // Shaders that use Int64 are then invalid Vulkan and may crash or misdraw.
++            && !(vulkan_name(feature.member) == "shaderInt64"
++                && std::env::var_os("M2V_TRY_NO_INT64").is_some())
++        {
+             missing.push(Missing::Feature {
+                 structure: feature.structure,
+                 member: vulkan_name(feature.member),
