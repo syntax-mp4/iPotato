@@ -30,10 +30,15 @@ The first run is slow because it builds LLVM.
 
 ## Status
 
-- [ ] APK builds
-- [ ] GPU check passes
-- [ ] iOS boots
-- [ ] Liquid Glass shows up
+- [x] APK builds
+- [x] GPU check passes
+- [x] iOS boots
+- [x] Liquid Glass shows up
+- [ ] Optimized
+
+## Screenshot
+
+![iDroid running iOS with lavapipe](screenshot.jpg)
 
 ## Credits and license
 
