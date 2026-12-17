@@ -19,6 +19,7 @@ processor. Expect it to be very slow, if it works at all.
 3. When it turns green, download **idroid-lavapipe** from that run.
 
 The first run is slow because it builds LLVM.
+Or you could just download it from the releases page.
 
 ## Install it
 
