@@ -66,6 +66,36 @@ jobs:
           git clone --depth 1 --branch v0.10 https://github.com/tiann/iDroid.git
           ANDROID_NDK="$NDK" iDroid/scripts/gpu-sources.sh mesa
 
+          # Answers Mesa's questions about the Android LLVM (its own llvm-config cannot run here)
+          cat > llvm-config-android <<'PY'
+          #!/usr/bin/env python3
+          import glob, os, re, sys
+          root = os.environ["LLVM_PREFIX"]
+          inc, lib = root + "/include", root + "/lib"
+          libs = sorted(glob.glob(lib + "/libLLVM*.a"))
+          if not libs:
+              sys.exit("no LLVM libraries in " + lib)
+          if "--link-shared" in sys.argv:
+              sys.exit("only static LLVM here")
+          head = open(inc + "/llvm/Config/llvm-config.h").read()
+          flags = "-I%s -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS" % inc
+          names = [os.path.basename(x)[7:-2].lower() for x in libs]
+          answers = {
+              "--version": re.search(r'LLVM_VERSION_STRING "([^"]+)"', head).group(1),
+              "--prefix": root, "--includedir": inc, "--libdir": lib, "--bindir": root + "/bin",
+              "--cppflags": flags, "--cxxflags": flags, "--cflags": flags,
+              "--has-rtti": "YES", "--shared-mode": "static",
+              "--components": " ".join(names + ["engine", "native"]),
+              "--libs": " ".join(libs), "--libfiles": " ".join(libs),
+              "--ldflags": "-L" + lib, "--system-libs": "-llog -ldl -lm",
+          }
+          for arg in sys.argv[1:]:
+              if arg in answers:
+                  print(answers[arg])
+          PY
+          chmod +x llvm-config-android
+          export LLVM_PREFIX="$PWD/llvm-android"
+
           cat > cross.txt <<EOF
           [binaries]
           ar = '$BIN/llvm-ar'
@@ -74,8 +104,7 @@ jobs:
           c_ld = 'lld'
           cpp_ld = 'lld'
           strip = '$BIN/llvm-strip'
-          cmake = 'cmake'
-          llvm-config = '/bin/false'
+          llvm-config = '$PWD/llvm-config-android'
           pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PWD/no-pkgconfig', 'pkg-config']
 
           [host_machine]
@@ -86,13 +115,13 @@ jobs:
           EOF
 
           meson setup mesa-build iDroid/work/src/mesa --cross-file cross.txt \
-            --cmake-prefix-path="$PWD/llvm-android" \
             -Dbuildtype=release -Db_ndebug=true -Dcpp_rtti=true \
             -Dplatforms=android -Dplatform-sdk-version=33 -Dandroid-stub=true \
             -Dandroid-strict=false -Dandroid-libbacktrace=disabled \
             -Dgallium-drivers=llvmpipe -Dvulkan-drivers=swrast \
             -Dllvm=enabled -Dshared-llvm=disabled \
-            -Degl=disabled -Dzstd=disabled -Dvideo-codecs=
+            -Degl=disabled -Dzstd=disabled -Dexpat=disabled -Dvideo-codecs= \
+            -Dallow-fallback-for=libdrm -Dlibdrm:default_library=static
           ninja -C mesa-build
 
           LVP=$(find mesa-build -type f \( -name libvulkan_lvp.so -o -name vulkan.lvp.so \) | head -1)
@@ -100,6 +129,7 @@ jobs:
           "$BIN/llvm-nm" -D "$LVP" | grep -w HMI >/dev/null ||
             { echo "lavapipe has no Android driver entry (HMI)"; exit 1; }
           "$BIN/llvm-strip" -o libvulkan_freedreno.so "$LVP"
+          "$BIN/llvm-readelf" -d libvulkan_freedreno.so | grep NEEDED
 
       # One signing key for every run, so a newer build installs over the older one.
       - name: Restore signing key
