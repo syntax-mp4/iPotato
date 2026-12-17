@@ -1,0 +1,137 @@
+name: iDroid with lavapipe (experimental)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      LLVM_VER: 19.1.7
+      NDK_VER: 29.0.14206865
+    steps:
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config flex bison glslang-tools \
+            apksigner zipalign zip unzip
+          pip install meson mako packaging pyyaml
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VER" >/dev/null
+          echo "NDK=$ANDROID_HOME/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          echo "BIN=$ANDROID_HOME/ndk/$NDK_VER/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_ENV"
+
+      - name: Download the official iDroid APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.10 -R tiann/iDroid -p '*.apk' -D apk
+          ls -l apk
+
+      - name: Restore built LLVM
+        id: llvm
+        uses: actions/cache/restore@v4
+        with:
+          path: llvm-android
+          key: llvm-android-${{ env.LLVM_VER }}-${{ env.NDK_VER }}-v1
+
+      - name: Build LLVM for Android (slow, first run only)
+        if: steps.llvm.outputs.cache-hit != 'true'
+        run: |
+          curl -fL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VER/llvm-project-$LLVM_VER.src.tar.xz"
+          tar xf llvm.tar.xz && rm llvm.tar.xz
+          cmake -S llvm-project-$LLVM_VER.src/llvm -B llvm-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-33 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PWD/llvm-android" \
+            -DLLVM_TARGETS_TO_BUILD=AArch64 \
+            -DLLVM_HOST_TRIPLE=aarch64-linux-android33 \
+            -DLLVM_DEFAULT_TARGET_TRIPLE=aarch64-linux-android33 \
+            -DLLVM_ENABLE_RTTI=ON -DLLVM_BUILD_TOOLS=OFF -DLLVM_INCLUDE_TESTS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_TERMINFO=OFF \
+            -DLLVM_ENABLE_LIBXML2=OFF
+          ninja -C llvm-build install
+          rm -rf llvm-build llvm-project-$LLVM_VER.src
+
+      - name: Save built LLVM
+        if: steps.llvm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: llvm-android
+          key: llvm-android-${{ env.LLVM_VER }}-${{ env.NDK_VER }}-v1
+
+      - name: Build lavapipe
+        run: |
+          git clone --depth 1 --branch v0.10 https://github.com/tiann/iDroid.git
+          ANDROID_NDK="$NDK" iDroid/scripts/gpu-sources.sh mesa
+
+          cat > cross.txt <<EOF
+          [binaries]
+          ar = '$BIN/llvm-ar'
+          c = '$BIN/aarch64-linux-android33-clang'
+          cpp = ['$BIN/aarch64-linux-android33-clang++', '-static-libstdc++']
+          c_ld = 'lld'
+          cpp_ld = 'lld'
+          strip = '$BIN/llvm-strip'
+          cmake = 'cmake'
+          llvm-config = '/bin/false'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$PWD/no-pkgconfig', 'pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+          meson setup mesa-build iDroid/work/src/mesa --cross-file cross.txt \
+            --cmake-prefix-path="$PWD/llvm-android" \
+            -Dbuildtype=release -Db_ndebug=true -Dcpp_rtti=true \
+            -Dplatforms=android -Dplatform-sdk-version=33 -Dandroid-stub=true \
+            -Dandroid-strict=false -Dandroid-libbacktrace=disabled \
+            -Dgallium-drivers=llvmpipe -Dvulkan-drivers=swrast \
+            -Dllvm=enabled -Dshared-llvm=disabled \
+            -Degl=disabled -Dzstd=disabled -Dvideo-codecs=
+          ninja -C mesa-build
+
+          LVP=$(find mesa-build -type f \( -name libvulkan_lvp.so -o -name vulkan.lvp.so \) | head -1)
+          [ -n "$LVP" ] || { echo "no lavapipe library was built"; exit 1; }
+          "$BIN/llvm-nm" -D "$LVP" | grep -w HMI >/dev/null ||
+            { echo "lavapipe has no Android driver entry (HMI)"; exit 1; }
+          "$BIN/llvm-strip" -o libvulkan_freedreno.so "$LVP"
+
+      # One signing key for every run, so a newer build installs over the older one.
+      - name: Restore signing key
+        uses: actions/cache@v4
+        with:
+          path: my.keystore
+          key: signing-key-v1
+
+      - name: Put lavapipe into the APK
+        run: |
+          APK=$(ls apk/*.apk | head -1)
+          python3 - "$APK" unsigned.apk libvulkan_freedreno.so <<'PY'
+          import sys, zipfile
+          src, dst, lib = sys.argv[1:]
+          target = "lib/arm64-v8a/libvulkan_freedreno.so"
+          with zipfile.ZipFile(src) as a, zipfile.ZipFile(dst, "w") as b:
+              if target not in a.namelist():
+                  sys.exit("this APK has no " + target)
+              for info in a.infolist():
+                  if info.filename.startswith("META-INF/") and info.filename.endswith((".SF", ".RSA", ".DSA", ".EC", ".MF")):
+                      continue
+                  data = open(lib, "rb").read() if info.filename == target else a.read(info)
+                  b.writestr(info, data, compress_type=info.compress_type)
+          PY
+          zipalign -f -p 4 unsigned.apk aligned.apk
+          [ -f my.keystore ] || keytool -genkeypair -keystore my.keystore -alias me \
+            -storepass android -keypass android -keyalg RSA -validity 10000 -dname CN=me
+          apksigner sign --ks my.keystore --ks-pass pass:android \
+            --out idroid-lavapipe.apk aligned.apk
+
+      - name: Upload the finished APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: idroid-lavapipe
+          path: idroid-lavapipe.apk
